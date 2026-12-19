@@ -2171,7 +2171,8 @@
         initTheme();
         bind();
         initExtras();
-        log("订阅控制台已加载", "info");
+        // 版本标记：面板日志里出现这一行，说明新版前端脚本已加载（排查「点了没反应」时先看这里）
+        log("订阅控制台已加载 · build 2026-12-19（在线优选 / v2ray / 落地池）", "info");
         renderData();
         loadInitial();
     }
