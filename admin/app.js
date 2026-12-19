@@ -545,26 +545,26 @@
     }
 
     /**
-     * 读取完整凭证里的公钥/私钥并刷新渲染。
+     * 按需读取私钥（带 confirm=1，服务端会写审计记录）。
      * 失败只降级为「无密钥」并写日志，不打断状态刷新流程。
-     * @returns {Promise<void>}
+     * @returns {Promise<boolean>} 是否成功取到密钥
      */
     async function loadKeys() {
         var r = null;
         try {
-            r = await api("/api/keys");
+            r = await api("/api/keys?confirm=1");
         } catch (e) {
             log("读取凭证密钥失败：" + (e && e.message ? e.message : e), "err");
             state.keys = { wg: null, masque: null };
             state.reveal = { wg: false, masque: false };
-            return;
+            return false;
         }
 
         if (!r.ok) {
             log("读取凭证密钥失败：" + errOf(r), "err");
             state.keys = { wg: null, masque: null };
             state.reveal = { wg: false, masque: false };
-            return;
+            return false;
         }
 
         var body = r.body || {};
@@ -574,10 +574,13 @@
         };
         // 取到的可能是新私钥（重新注册后），一律回到掩码态
         state.reveal = { wg: false, masque: false };
+        return true;
     }
 
     /**
-     * 读取 /api/status 并刷新界面；每次刷新都重新取密钥（注册完成后私钥会变）。
+     * 读取 /api/status 并刷新界面。
+     * 私钥**不再**随状态刷新自动拉取：只有用户点「显示」并确认后才调用 /api/keys?confirm=1。
+     * 公钥来自 /api/status 的脱敏摘要，不受此影响。
      * @param {boolean} [quiet] 静默刷新（不写「状态已刷新」日志）
      * @returns {Promise<any|null>} 状态对象；失败返回 null
      */
@@ -589,12 +592,9 @@
         }
         state.status = r.body || {};
 
-        // 先清空并按「无密钥」降级渲染，避免刷新瞬间还展示上一轮的旧密钥
+        // 每次刷新都回到「无私钥」状态：私钥只在用户显式确认后才加载
         state.keys = { wg: null, masque: null };
         state.reveal = { wg: false, masque: false };
-        renderData();
-
-        await loadKeys();
         renderData();
 
         if (!quiet) {
@@ -705,7 +705,8 @@
         var summary = state.status ? state.status[stage] : null;
         var has = !!summary;
         var item = state.keys ? state.keys[stage] : null;
-        var pubKey = item ? item.publicKey : "";
+        // 公钥优先用已导出的凭证，其次用 /api/status 摘要里的公钥（无需为看公钥而导出私钥）
+        var pubKey = (item && item.publicKey) || (summary && summary.publicKey) || "";
         var privKey = item ? item.privateKey : "";
         var revealed = has && privKey && !!state.reveal[stage];
 
@@ -741,7 +742,7 @@
         if (privNode) {
             var privText = "未注册";
             if (has && privKey) privText = revealed ? privKey : maskKey(privKey);
-            else if (has) privText = "—";
+            else if (has) privText = "未导出（点「显示」加载）";
             privNode.textContent = privText;
             privNode.classList.toggle("is-empty", !has || !privKey);
             privNode.classList.toggle("is-masked", has && !!privKey && !revealed);
@@ -763,7 +764,8 @@
         var privToggleBtn = card.querySelector('[data-action="toggle-priv"]');
         if (privToggleBtn) {
             privToggleBtn.hidden = !has;
-            privToggleBtn.disabled = !(has && privKey);
+            // 私钥未加载时也要可点：点击会先弹确认，再按需导出
+            privToggleBtn.disabled = !has;
             privToggleBtn.classList.toggle("is-active", !!revealed);
             privToggleBtn.setAttribute("aria-pressed", revealed ? "true" : "false");
             var textNode = privToggleBtn.querySelector("[data-toggle-text]");
@@ -1734,14 +1736,46 @@
 
     /**
      * 切换某段私钥的明文 / 掩码显示。
+     * 私钥未加载时：先弹确认，再调用 /api/keys?confirm=1 按需导出（服务端留审计）。
      * @param {"wg"|"masque"} stage 阶段名
      */
-    function toggleReveal(stage) {
+    async function toggleReveal(stage) {
+        var label = stage === "wg" ? "WireGuard" : "MASQUE";
         var item = state.keys ? state.keys[stage] : null;
-        if (!item || !item.privateKey) return;
+
+        if (!item || !item.privateKey) {
+            var ok = await openConfirm({
+                kicker: "Export",
+                icon: "i-key",
+                title: "导出 " + label + " 私钥",
+                desc: "私钥等同于设备凭据，泄露后他人可直接使用你的 WARP 额度。",
+                impactTitle: "本次操作会",
+                impact: [
+                    { text: "从服务端读取明文私钥到浏览器内存", icon: "i-key", tone: "warn" },
+                    { text: "在服务端写入一条导出审计记录", icon: "i-clock", tone: "info" }
+                ],
+                confirmText: "确认导出",
+                confirmClass: "btn-danger"
+            });
+            if (!ok) return;
+
+            var loaded = await loadKeys();
+            if (!loaded) return;
+
+            item = state.keys ? state.keys[stage] : null;
+            if (!item || !item.privateKey) {
+                log(label + " 私钥不可用（可能尚未注册）", "warn");
+                renderCred(stage);
+                return;
+            }
+            state.reveal[stage] = true;
+            renderCred(stage);
+            log(label + " 私钥已显示", "info");
+            return;
+        }
+
         state.reveal[stage] = !state.reveal[stage];
         renderCred(stage);
-        var label = stage === "wg" ? "WireGuard" : "MASQUE";
         log(label + " 私钥已" + (state.reveal[stage] ? "显示" : "隐藏"), "info");
     }
 
@@ -1845,9 +1879,256 @@
         }
     }
 
+    /* ------------------------------ 在线优选 / 落地节点池 ------------------------------ */
+
+    var PROBE_TIMEOUT_MS = 2500;   // 单个端点探测超时
+    var PROBE_CONCURRENCY = 6;     // 并发探测数
+    var SLOW_MS = 400;             // 超过该延迟标为"偏慢"
+
+    var pref = { results: [], saved: [], testing: false };
+
+    function byId(id) {
+        return document.getElementById(id);
+    }
+
+    function esc(text) {
+        return String(text === null || text === undefined ? "" : text).replace(/[&<>"']/g, function (ch) {
+            return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch];
+        });
+    }
+
+    function fmtAge(ms) {
+        if (ms === null || ms === undefined) return "—";
+        var seconds = Math.round(ms / 1000);
+        if (seconds < 60) return seconds + " 秒前";
+        if (seconds < 3600) return Math.round(seconds / 60) + " 分钟前";
+        return Math.round(seconds / 3600) + " 小时前";
+    }
+
+    /**
+     * 探测单个端点的 TCP 443 握手延迟。
+     *
+     * 用 IP 直连必然因证书不匹配而失败，但"失败本身"说明 TCP + TLS 握手已经完成，
+     * 因此耗时可以当作可达性与延迟的度量；只有超时才判为不可达。
+     * 局限：测的是 TCP 443，AmneziaWG 走 UDP，浏览器无法直接测。
+     */
+    function probeEndpoint(ip) {
+        return new Promise(function (resolve) {
+            var started = performance.now();
+            var controller = typeof AbortController === "function" ? new AbortController() : null;
+            var settled = false;
+            var timer = setTimeout(function () {
+                if (settled) return;
+                settled = true;
+                if (controller) { try { controller.abort(); } catch (e) { /* 忽略 */ } }
+                resolve({ ip: ip, ms: null, ok: false });
+            }, PROBE_TIMEOUT_MS);
+
+            var init = { mode: "no-cors", cache: "no-store" };
+            if (controller) init.signal = controller.signal;
+
+            fetch("https://" + ip + ":443/", init).then(finish, finish);
+
+            function finish() {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve({ ip: ip, ms: Math.round(performance.now() - started), ok: true });
+            }
+        });
+    }
+
+    function renderPrefList() {
+        var list = byId("pref-list");
+        if (!list) return;
+        var savedMap = {};
+        pref.saved.forEach(function (ip) { savedMap[ip] = true; });
+
+        var maxMs = 1;
+        pref.results.forEach(function (r) { if (r.ok && r.ms > maxMs) maxMs = r.ms; });
+
+        list.innerHTML = pref.results.map(function (r, index) {
+            var cls = "pref-row";
+            if (!r.ok) cls += " is-bad";
+            else if (r.ms > SLOW_MS) cls += " is-slow";
+            if (savedMap[r.ip]) cls += " is-saved";
+            var pct = r.ok ? Math.max(4, Math.round(r.ms / maxMs * 100)) : 0;
+            return '<div class="' + cls + '" role="listitem">' +
+                '<span class="pref-rank">' + (index + 1) + "</span>" +
+                '<code class="pref-ip">' + esc(r.ip) + "</code>" +
+                '<span class="pref-bar"><span style="width:' + pct + '%"></span></span>' +
+                '<span class="pref-ms">' + (r.ok ? r.ms + " ms" : "超时") + "</span>" +
+                "</div>";
+        }).join("");
+    }
+
+    function setPrefBadge(text, kind) {
+        var badge = byId("pref-badge");
+        var label = byId("pref-badge-text");
+        if (label) label.textContent = text;
+        if (badge) badge.className = "chip " + (kind || "is-muted");
+    }
+
+    async function loadPreferred() {
+        try {
+            var r = await api("/api/preferred");
+            pref.saved = (r.ok && r.body && Array.isArray(r.body.ips)) ? r.body.ips : [];
+        } catch (e) {
+            pref.saved = [];
+        }
+        var savedEl = byId("pref-saved");
+        if (pref.saved.length) {
+            setPrefBadge("已启用 " + pref.saved.length + " 个", "is-ok");
+            if (savedEl) savedEl.textContent = "已保存 " + pref.saved.length + " 个优选端点：" + pref.saved.join("、");
+        } else {
+            setPrefBadge("未启用", "is-muted");
+            if (savedEl) savedEl.textContent = "当前未保存优选，订阅使用内置端点池。";
+        }
+        renderPrefList();
+    }
+
+    async function runPreferredTest() {
+        if (pref.testing) return;
+        pref.testing = true;
+
+        var btn = byId("btn-pref-test");
+        var text = byId("btn-pref-test-text");
+        var progress = byId("pref-progress");
+        var fill = byId("pref-progress-fill");
+        var ptext = byId("pref-progress-text");
+        var saveBtn = byId("btn-pref-save");
+        if (btn) btn.disabled = true;
+        if (text) text.textContent = "测速中…";
+        if (saveBtn) saveBtn.disabled = true;
+        if (progress) progress.hidden = false;
+
+        try {
+            var r = await api("/api/endpoints");
+            var candidates = (r.ok && r.body && Array.isArray(r.body.candidates)) ? r.body.candidates : [];
+            if (!candidates.length) {
+                log("没有可测速的候选端点", "warn");
+                return;
+            }
+
+            pref.results = [];
+            var total = candidates.length;
+            var doneCount = 0;
+            var queue = candidates.slice();
+
+            var worker = async function () {
+                while (queue.length) {
+                    var ip = queue.shift();
+                    pref.results.push(await probeEndpoint(ip));
+                    doneCount += 1;
+                    if (fill) fill.style.width = Math.round(doneCount / total * 100) + "%";
+                    if (ptext) ptext.textContent = doneCount + " / " + total;
+                }
+            };
+
+            var workers = [];
+            for (var i = 0; i < Math.min(PROBE_CONCURRENCY, total); i += 1) workers.push(worker());
+            await Promise.all(workers);
+
+            pref.results.sort(function (a, b) {
+                if (a.ok !== b.ok) return a.ok ? -1 : 1;
+                return (a.ms || 0) - (b.ms || 0);
+            });
+            renderPrefList();
+
+            var reachable = pref.results.filter(function (x) { return x.ok; }).length;
+            if (saveBtn) saveBtn.disabled = reachable === 0;
+            log("测速完成：" + reachable + " / " + total + " 个端点可达", reachable ? "ok" : "warn");
+        } catch (e) {
+            log("测速失败：" + (e && e.message ? e.message : e), "err");
+        } finally {
+            pref.testing = false;
+            if (btn) btn.disabled = false;
+            if (text) text.textContent = "重新测速";
+        }
+    }
+
+    async function savePreferred() {
+        var input = byId("pref-top-n");
+        var n = Math.max(1, Math.min(32, parseInt(input && input.value, 10) || 6));
+        var ips = pref.results.filter(function (r) { return r.ok; }).slice(0, n).map(function (r) { return r.ip; });
+        if (!ips.length) {
+            log("没有可保存的可达端点，请先测速", "warn");
+            return;
+        }
+        var r = await api("/api/preferred", { method: "POST", body: { ips: ips } });
+        if (r.ok) {
+            log("已保存 " + ips.length + " 个优选端点，订阅将优先使用", "ok");
+            await loadPreferred();
+        } else {
+            log("保存优选失败：" + ((r.body && r.body.error) || r.status), "err");
+        }
+    }
+
+    async function clearPreferred() {
+        var r = await api("/api/preferred", { method: "DELETE" });
+        if (r.ok) {
+            log("已清除优选，订阅回到内置端点池", "info");
+            await loadPreferred();
+        } else {
+            log("清除优选失败", "err");
+        }
+    }
+
+    async function loadVpnGate() {
+        try {
+            var r = await api("/api/vpngate");
+            if (!r.ok || !r.body) return;
+            var count = byId("vg-count");
+            var age = byId("vg-age");
+            var ttl = byId("vg-ttl");
+            if (count) count.textContent = r.body.count + " 个";
+            if (age) age.textContent = r.body.cached ? fmtAge(r.body.age) : "尚未拉取";
+            if (ttl) ttl.textContent = Math.round(r.body.ttl / 60) + " 分钟";
+        } catch (e) {
+            /* 状态读取失败不影响其它功能 */
+        }
+    }
+
+    async function refreshVpnGate() {
+        var btn = byId("btn-vg-refresh");
+        var text = byId("btn-vg-refresh-text");
+        if (btn) btn.disabled = true;
+        if (text) text.textContent = "拉取中…";
+        try {
+            var r = await api("/api/vpngate", { method: "POST" });
+            if (r.ok && r.body) {
+                log("落地节点池已刷新：" + r.body.count + " 个节点", r.body.count ? "ok" : "warn");
+            } else {
+                log("刷新落地节点池失败", "err");
+            }
+        } catch (e) {
+            log("刷新落地节点池失败：" + (e && e.message ? e.message : e), "err");
+        } finally {
+            if (btn) btn.disabled = false;
+            if (text) text.textContent = "立即刷新";
+            await loadVpnGate();
+        }
+    }
+
+    /** 优选与落地池面板的事件绑定与首屏加载（页面不含这些元素时静默跳过）。 */
+    function initExtras() {
+        if (!byId("panel-preferred")) return;
+        var testBtn = byId("btn-pref-test");
+        if (testBtn) testBtn.addEventListener("click", runPreferredTest);
+        var saveBtn = byId("btn-pref-save");
+        if (saveBtn) saveBtn.addEventListener("click", savePreferred);
+        var clearBtn = byId("btn-pref-clear");
+        if (clearBtn) clearBtn.addEventListener("click", clearPreferred);
+        var vgBtn = byId("btn-vg-refresh");
+        if (vgBtn) vgBtn.addEventListener("click", refreshVpnGate);
+        loadPreferred();
+        loadVpnGate();
+    }
+
     function boot() {
         initTheme();
         bind();
+        initExtras();
         log("订阅控制台已加载", "info");
         renderData();
         loadInitial();

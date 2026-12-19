@@ -2955,3 +2955,184 @@ html[data-theme="dark"] .theme-toggle .icon-moon {
         transition-duration: 0.01ms !important;
     }
 }
+
+/* ============================ 在线优选 / 落地节点池 ============================ */
+
+.pref-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.pref-topn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--muted);
+}
+
+.pref-topn input {
+    width: 64px;
+    padding: 6px 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    text-align: center;
+}
+
+.pref-progress {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+}
+
+.pref-progress .progress-track {
+    flex: 1;
+}
+
+.pref-progress-text {
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.pref-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 0 0 14px;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--faint);
+}
+
+.pref-note .icon {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    margin-top: 2px;
+}
+
+.pref-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 320px;
+    overflow-y: auto;
+    margin-bottom: 12px;
+}
+
+.pref-row {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) 120px 76px;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 10px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--surface-2);
+    font-size: 13px;
+}
+
+.pref-row.is-saved {
+    border-color: var(--accent);
+    background: var(--accent-softer);
+}
+
+.pref-row.is-bad {
+    opacity: 0.55;
+}
+
+.pref-rank {
+    color: var(--faint);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+
+.pref-ip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.pref-bar {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--surface-3);
+    overflow: hidden;
+}
+
+.pref-bar > span {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--ok);
+}
+
+.pref-row.is-slow .pref-bar > span {
+    background: var(--warn);
+}
+
+.pref-row.is-bad .pref-bar > span {
+    background: var(--line-strong);
+}
+
+.pref-ms {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-2);
+}
+
+.pref-saved {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--muted);
+}
+
+.vg-stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+}
+
+.vg-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--surface-2);
+}
+
+.vg-label {
+    font-size: 12px;
+    color: var(--faint);
+}
+
+.vg-value {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 640px) {
+    .pref-row {
+        grid-template-columns: 24px minmax(0, 1fr) 64px;
+    }
+
+    .pref-bar {
+        display: none;
+    }
+}

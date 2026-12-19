@@ -74,9 +74,22 @@ const KV_AUTH_FAIL = "auth:fail:";
 // VPN Gate 落地节点池快照：{at, nodes}（详见第 8.2 节）
 // v2：节点命名改为「<CC>住宅/机房-<n>」，旧 key（VPNGate-CC-n 命名）不再读取
 const KV_VPNGATE = "vpngate:pool:v2";
+// 在线优选端点：{ at, ips: string[] }（详见 resolveEndpointsForSub）
+const KV_PREFERRED = "warp:preferred:v1";
+// 远程端点配置（ips.json）短缓存：{ at, data }，避免每次 /sub 都打上游
+const KV_ENDPOINTS_CACHE = "warp:endpoints:cache:v1";
+// 私钥导出审计：{ items: [{ at, ip, ua }] }，只保留最近若干条
+const KV_KEYS_AUDIT = "auth:keysAudit";
+const KEYS_AUDIT_MAX = 10;
+// 优选端点数量上限（防止 KV 被写爆）
+const PREFERRED_MAX_IPS = 32;
+/** 远程端点配置的缓存时长（秒）。 */
+const ENDPOINTS_CACHE_TTL = 300;
 
 const COOKIE_NAME = "warp_auth";
 const COOKIE_MAX_AGE = 2592000;          // 30 天
+// 会话令牌有效期（毫秒），与 COOKIE_MAX_AGE 保持一致
+const SESSION_TTL_MS = COOKIE_MAX_AGE * 1000;
 const LOGIN_FAIL_LIMIT = 10;             // 同一 IP 连续失败上限
 const LOGIN_FAIL_TTL = 600;              // 失败计数窗口（秒）
 
@@ -88,6 +101,8 @@ const HTML_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-contro
 const LOGIN_REDIRECT_HEADERS = { location: "/admin/", "cache-control": "no-store" };
 
 const te = new TextEncoder();
+/** 解码器（TextEncoder 没有 decode 方法，解码必须用 TextDecoder）。 */
+const td = new TextDecoder();
 
 /* ------------------------------ 2. MD5 ------------------------------ */
 /* Workers 无内置 MD5，这里实现标准 RFC 1321。仅用于派发会话标记与订阅 token，
@@ -201,6 +216,29 @@ function rawBase(env) {
     return (v || DEFAULT_RAW_BASE).replace(/\/+$/, "");
 }
 
+/**
+ * 优先读取「随本次部署一起上传的静态资源」（Pages 高级模式的 `env.ASSETS`）。
+ *
+ * 为什么重要：默认配置下管理面板 JS 与 ips.json 都是从上游仓库 raw 热加载的，
+ * 这些脚本在你的域名下执行、且能调用 `/api/keys` 拿到私钥 —— 属于供应链风险；
+ * 同时也意味着「改自己仓库里的 admin/ 不会生效」。
+ * 优先用本部署的资产可以从根上消除这两点。
+ *
+ * 取不到（Workers 形态 / 未绑定 ASSETS / 文件不存在）时返回 null，由调用方回退 raw 反代。
+ * @param {object} env Worker 环境
+ * @param {string} pathname 站内绝对路径，如 "/admin/index.html"
+ * @returns {Promise<Response|null>}
+ */
+async function fetchOwnAsset(env, pathname) {
+    const assets = env && env.ASSETS;
+    if (!assets || typeof assets.fetch !== "function") return null;
+    try {
+        const res = await assets.fetch(new Request(new URL(pathname, "https://assets.invalid/")));
+        if (res && res.ok) return res;
+    } catch { /* 回退 raw 反代 */ }
+    return null;
+}
+
 /** 常数时间字符串比较：逐字符异或累加，不提前返回。 */
 function safeEqual(a, b) {
     const x = String(a === null || a === undefined ? "" : a);
@@ -253,9 +291,81 @@ function requestUa(request) {
     return request.headers.get("user-agent") || "";
 }
 
-/** 会话标记 AUTH_KEY = md5(ADMIN + host + ua)。 */
-function authKey(env, host, ua) {
-    return md5(String(env.ADMIN) + host + ua);
+/**
+ * 会话令牌（替代旧的 `md5(ADMIN + host + ua)` 静态派生）。
+ *
+ * 旧实现的问题：令牌是密码的确定性哈希，无法失效（登出只清 Cookie，服务端永远接受），
+ * 且登录响应体把它回给前端 JS，XSS 一次即等于永久管理员权限。
+ *
+ * 新实现：base64url(payload) + "." + HMAC-SHA256(payload)，payload 含签发/过期时间与 host。
+ *   - 服务端无状态校验，签名不符或过期一律拒绝；
+ *   - 轮换 SESSION_SECRET（或 ADMIN）即可让全部已签发令牌立即失效；
+ *   - host 绑定，避免令牌被拿到别的域名复用。
+ * 密钥优先级：SESSION_SECRET > ADMIN（未单独配置时退回 ADMIN，保持单密钥部署可用）。
+ */
+function sessionSecret(env) {
+    const custom = env && typeof env.SESSION_SECRET === "string" ? env.SESSION_SECRET : "";
+    return custom || String(env && env.ADMIN ? env.ADMIN : "");
+}
+
+function b64urlEncode(u8) {
+    const CHUNK = 0x8000;
+    let bin = "";
+    for (let i = 0; i < u8.length; i += CHUNK) {
+        bin += String.fromCharCode.apply(null, u8.subarray(i, i + CHUNK));
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64urlDecode(text) {
+    const padded = text.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (text.length % 4)) % 4);
+    return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+}
+
+async function hmacHex(secret, data) {
+    const key = await crypto.subtle.importKey("raw", te.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const sig = await crypto.subtle.sign("HMAC", key, te.encode(data));
+    return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** 签发会话令牌。 */
+async function issueSession(env, host) {
+    const now = Date.now();
+    const payload = b64urlEncode(te.encode(JSON.stringify({
+        v: 1,
+        iat: now,
+        exp: now + SESSION_TTL_MS,
+        host: String(host || ""),
+    })));
+    return `${payload}.${await hmacHex(sessionSecret(env), payload)}`;
+}
+
+/** 校验会话令牌；通过返回 payload，否则返回 null。 */
+async function verifySession(env, token, host) {
+    if (!token || typeof token !== "string") return null;
+    const dot = token.indexOf(".");
+    if (dot <= 0 || token.indexOf(".", dot + 1) !== -1) return null;
+    const payload = token.slice(0, dot);
+    const signature = token.slice(dot + 1);
+    if (!/^[0-9a-f]{64}$/.test(signature)) return null;
+
+    let expected;
+    try {
+        expected = await hmacHex(sessionSecret(env), payload);
+    } catch {
+        return null;
+    }
+    if (!safeEqual(signature, expected)) return null;
+
+    try {
+        const data = JSON.parse(td.decode(b64urlDecode(payload)));
+        if (!data || data.v !== 1) return null;
+        if (!Number.isFinite(data.exp) || data.exp <= Date.now()) return null;
+        if (data.host && String(host || "") && data.host !== String(host)) return null;
+        return data;
+    } catch {
+        return null;
+    }
 }
 
 function readCookie(request, name) {
@@ -274,12 +384,11 @@ function readCookie(request, name) {
 
 /**
  * 校验会话：Cookie -> X-Auth-Key -> Authorization: Bearer 依次尝试。
- * @returns {boolean}
+ * @returns {Promise<boolean>}
  */
-function requireAuth(request, env, host, ua) {
+async function requireAuth(request, env, host, ua) {
     if (!env || !env.ADMIN) return false;
-    const expect = authKey(env, host === undefined ? requestHost(request) : host,
-        ua === undefined ? requestUa(request) : ua);
+    const h = host === undefined ? requestHost(request) : host;
     const candidates = [];
     const cookie = readCookie(request, COOKIE_NAME);
     if (cookie) candidates.push(cookie);
@@ -289,7 +398,7 @@ function requireAuth(request, env, host, ua) {
     const m = authz.match(/^Bearer\s+(.+)$/i);
     if (m) candidates.push(m[1].trim());
     for (const c of candidates) {
-        if (safeEqual(c, expect)) return true;
+        if (await verifySession(env, c, h)) return true;
     }
     return false;
 }
@@ -683,6 +792,8 @@ function wgSummary(dev) {
     if (!dev) return null;
     return {
         deviceId: maskId(dev.deviceId),
+        // 设备公钥不是秘密，放在状态接口里，面板无需为显示公钥而导出私钥
+        publicKey: dev.publicKey || "",
         addressV4: dev.addressV4 || "",
         source: dev.source || "",
         ts: Number(dev.ts) || 0,
@@ -692,6 +803,7 @@ function masqueSummary(dev) {
     if (!dev) return null;
     return {
         deviceId: maskId(dev.deviceId),
+        publicKey: dev.publicKey || "",
         serverV4: dev.serverV4 || "",
         addressV4: dev.addressV4 || "",
         ts: Number(dev.ts) || 0,
@@ -1398,6 +1510,16 @@ function pickRemoteEndpoints(data) {
  * @returns {Promise<Record<string, {ips: unknown[], ports: unknown[]}>|null>} 合法远程配置块，或 null
  */
 async function fetchRemoteEndpoints(env, ua = "") {
+    // 1) 本部署自带的 admin/ips.json（Pages 高级模式）
+    const own = await fetchOwnAsset(env, `/admin/${IPS_JSON_FILE}`);
+    if (own) {
+        try {
+            const picked = pickRemoteEndpoints(await own.json());
+            if (picked) return picked;
+        } catch { /* 落到 raw 反代 */ }
+    }
+
+    // 2) 回退：反代 ADMIN_RAW_BASE 的 ips.json
     const headers = {};
     if (typeof ua === "string" && ua) headers["User-Agent"] = ua;
     const controller = new AbortController();
@@ -1433,6 +1555,135 @@ async function resolveEndpoints(env, ua = "") {
     const base = isPlainObject(CFG.endpoints) ? CFG.endpoints : {};
     const remote = await fetchRemoteEndpoints(env, ua);
     return { ...base, ...(remote || {}) };
+}
+
+/* ---- 6.4 在线优选端点 ---- */
+
+/**
+ * 端点字符串是否可作为节点 server：IPv4 / 域名 / 裸 IPv6。
+ * 拒绝空白、斜杠（CIDR）、端口、协议前缀等，避免把非法串写进订阅。
+ */
+function isValidEndpointIp(value) {
+    if (typeof value !== "string") return false;
+    const text = value.trim();
+    if (!text || text.length > 128) return false;
+    if (/[\s/\\?#@]/.test(text)) return false;
+    if (text.includes(":")) return /^[0-9a-fA-F:]+$/.test(text); // 裸 IPv6
+    return /^[A-Za-z0-9._-]+$/.test(text);
+}
+
+/** 读取优选端点；不存在 / 结构非法 / 全部条目非法时返回 null。 */
+async function readPreferred(env) {
+    try {
+        const data = await kvJson(env, KV_PREFERRED);
+        if (!data || !Array.isArray(data.ips)) return null;
+        const ips = [...new Set(data.ips.filter(isValidEndpointIp))].slice(0, PREFERRED_MAX_IPS);
+        if (!ips.length) return null;
+        return { at: Number(data.at) || 0, ips };
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 生成订阅时使用的端点配置：内置 + 远程 ips.json，**再叠加优选端点**。
+ *
+ * 优选存在时，各协议的 `ips` 整体替换为优选 IP（端口仍用各协议自己的 `ports`），
+ * 因此节点数会随优选数量变化；`/stats` 保持"不读 KV"的公开契约，不受影响。
+ */
+async function resolveEndpointsForSub(env, ua = "") {
+    const base = isPlainObject(CFG.endpoints) ? CFG.endpoints : {};
+    const remote = await fetchRemoteEndpointsCached(env, ua);
+    const endpoints = { ...base, ...(remote || {}) };
+    const preferred = await readPreferred(env);
+    if (!preferred) return endpoints;
+    const merged = {};
+    for (const [key, block] of Object.entries(endpoints)) {
+        merged[key] = isPlainObject(block) ? { ...block, ips: preferred.ips.slice() } : block;
+    }
+    return merged;
+}
+
+/**
+ * 带短缓存的远程端点配置读取（仅用于生成订阅）。
+ *
+ * `/sub` 原本每次请求都实时拉一次 ips.json（3 秒超时），上游抖动会直接拖慢订阅响应。
+ * 这里加 5 分钟 KV 缓存：命中则直接用，未命中才拉取并回写。
+ * 公开的 `/stats` 仍走不带缓存的 resolveEndpoints，保持「不读 KV」的既有契约。
+ */
+async function fetchRemoteEndpointsCached(env, ua = "") {
+    try {
+        const cached = await kvJson(env, KV_ENDPOINTS_CACHE);
+        const at = cached && Number(cached.at) > 0 ? Number(cached.at) : 0;
+        if (at && Date.now() - at < ENDPOINTS_CACHE_TTL * 1000 && isPlainObject(cached.data)) {
+            return cached.data;
+        }
+    } catch { /* 读缓存失败按未命中处理 */ }
+
+    const remote = await fetchRemoteEndpoints(env, ua);
+    if (remote) {
+        try {
+            await kvPutJson(env, KV_ENDPOINTS_CACHE, { at: Date.now(), data: remote }, {
+                expirationTtl: ENDPOINTS_CACHE_TTL,
+            });
+        } catch { /* 写缓存失败不影响本次订阅 */ }
+    }
+    return remote;
+}
+
+/** 候选端点列表（供前端测速）：每个配置条目取若干样本，CIDR 每次随机取主机地址。 */
+async function handleEndpoints(env, ua = "") {
+    const endpoints = await resolveEndpoints(env, ua);
+    const samplesPerEntry = 3;
+    const candidates = [];
+    const seen = new Set();
+
+    for (const protocol of PROTOCOL_ORDER) {
+        const fallback = defaultEndpoint(protocol, null);
+        const config = endpointConfig(protocol, endpoints);
+        const rawIps = config && Array.isArray(config.ips) ? config.ips : [];
+        for (const entry of rawIps) {
+            const ipOnly = parseEndpoint(entry, fallback.port, fallback).ip;
+            const isCidr = ipOnly.includes("/");
+            for (let i = 0; i < (isCidr ? samplesPerEntry : 1); i += 1) {
+                const resolved = isCidr ? (randomIpFromCidr(ipOnly) || fallback.ip) : ipOnly;
+                if (resolved && !seen.has(resolved)) {
+                    seen.add(resolved);
+                    candidates.push(resolved);
+                }
+            }
+        }
+    }
+
+    const preferred = await readPreferred(env);
+    return json({
+        ok: true,
+        candidates,
+        preferred: preferred ? { at: preferred.at, ips: preferred.ips } : null,
+        maxIps: PREFERRED_MAX_IPS,
+    });
+}
+
+async function handlePreferredGet(env) {
+    const preferred = await readPreferred(env);
+    return json({ ok: true, at: preferred ? preferred.at : 0, ips: preferred ? preferred.ips : [] });
+}
+
+async function handlePreferredSet(env, request) {
+    let payload = {};
+    try { payload = await request.json(); } catch { payload = {}; }
+    const raw = Array.isArray(payload && payload.ips) ? payload.ips : [];
+    const ips = [...new Set(raw.map((v) => (typeof v === "string" ? v.trim() : "")).filter(isValidEndpointIp))]
+        .slice(0, PREFERRED_MAX_IPS);
+    if (!ips.length) return json({ ok: false, error: "没有有效端点" }, 400);
+    const at = Date.now();
+    await kvPutJson(env, KV_PREFERRED, { at, ips });
+    return json({ ok: true, at, ips });
+}
+
+async function handlePreferredClear(env) {
+    try { await env.KV.delete(KV_PREFERRED); } catch { /* 忽略 */ }
+    return json({ ok: true });
 }
 
 /**
@@ -2195,6 +2446,61 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints) {
 }
 
 /* ---------------------------------------------------------------------------
+ * 8.1b v2rayN / v2rayNG 订阅（wireguard:// 链接）
+ *
+ * 现状（2026-12 调研）：v2rayN / v2rayNG 支持 WireGuard 协议，订阅可携带 WireGuard 节点，
+ * 通用链接格式：
+ *   wireguard://{privateKey}@{server}:{port}?publickey={publicKey}&address={ip}&mtu={mtu}&reserved={r}#{name}
+ *
+ * 必须说清的局限：
+ *   - Xray / v2rayN **不支持 AmneziaWG 混淆参数**（jc/jmin/jmax/i1），这里导出的是裸 WireGuard，
+ *     在会识别 WireGuard 握手特征的网络里可能被阻断；
+ *   - **不支持 MASQUE**，所以只有 AmneziaWG 那一组端点能导出；
+ *   - 因此 v2ray 订阅是功能子集，不是 mihomo / 小火箭订阅的等价替代。
+ * ------------------------------------------------------------------------- */
+
+/** v2rayN 侧隧道地址（与其它订阅路径一致的 172.16.0.2，带 /32）。 */
+const V2RAY_TUNNEL_ADDR = "172.16.0.2/32";
+
+/** 生成一条 v2rayN / v2rayNG 的 WireGuard 导入链接。 */
+function v2rayWgLink(dev, endpoint, name) {
+    // 与其它订阅路径同一道校验：坏凭证同样抛错（/sub 会兜底成 404）
+    assertWgPrivateKey(dev.privateKey);
+
+    const fallback = defaultEndpoint(PROTOCOL_AWG, undefined);
+    const target = parseEndpoint(endpoint, fallback.port, fallback);
+    const query = [
+        `publickey=${encodeURIComponent(dev.serverPublicKey || WG_SERVER_PUBLIC_KEY)}`,
+        `address=${encodeURIComponent(V2RAY_TUNNEL_ADDR)}`,
+        `mtu=${CFG.mtu}`,
+        `reserved=${encodeURIComponent(SR_RESERVED)}`,
+    ];
+    return `wireguard://${encodeURIComponent(dev.privateKey)}@${srHostPort(target)}?${query.join("&")}#${encodeURIComponent(String(name))}`;
+}
+
+/**
+ * 生成全部 v2rayN 链接（仅 AmneziaWG 端点，裸 WireGuard，无混淆）。
+ * @param {object} wg AmneziaWG 设备记录（KV warp:wg:v1）
+ * @param {object} [endpoints] 端点配置
+ * @returns {string[]} wireguard:// 链接数组
+ */
+function 生成V2ray链接(wg, endpoints = CFG.endpoints) {
+    const used = new Set();
+    const links = [];
+    expandEndpoints(PROTOCOL_AWG, null, endpoints).forEach((endpoint, index) => {
+        links.push(v2rayWgLink(wg, endpoint, uniqueNodeName(used, `WG-${index + 1}`)));
+    });
+    return links;
+}
+
+/** v2rayN 标准订阅正文：每条链接一行，整体标准 Base64。 */
+function 生成V2ray订阅(wg, endpoints = CFG.endpoints) {
+    const links = 生成V2ray链接(wg, endpoints);
+    if (!links.length) throw new Error("v2ray subscription is empty");
+    return b64(te.encode(links.join("\n")));
+}
+
+/* ---------------------------------------------------------------------------
  * 8.2 VPN Gate 住宅落地：OpenVPN 节点池（仅 mihomo YAML 订阅附带）
  *
  * 数据来源：VPN Gate 公共 API（CSV，第 14 列 = 整份 .ovpn 的 base64）。
@@ -2214,10 +2520,23 @@ const VPNGATE_API_URL = "https://www.vpngate.net/api/iphone/";
 const VPNGATE_MAX_NODES = 24;
 /** 拉取 VPN Gate API 的超时（毫秒）。 */
 const VPNGATE_TIMEOUT_MS = 6000;
-/** 节点池成功结果的 KV 缓存时长（秒）。 */
-const VPNGATE_CACHE_TTL = 10800;
+/**
+ * 节点池成功结果的默认 KV 缓存时长（秒）。
+ * 从 3 小时降到 30 分钟：上游列表本身几小时才换一批，我们能做的是把自身缓存缩到最短。
+ * 可用环境变量 VPNGATE_TTL 覆盖（60–86400 秒）。
+ */
+const VPNGATE_CACHE_TTL = 1800;
 /** 拉取失败 / 0 个有效节点时的负缓存时长（秒），避免每次拉订阅都打上游。 */
 const VPNGATE_FAIL_TTL = 300;
+
+/** 落地池缓存 TTL（秒）：VPNGATE_TTL 优先，非法 / 越界时用内置默认。 */
+function vpnGateTtl(env) {
+    const raw = env && env.VPNGATE_TTL !== undefined && env.VPNGATE_TTL !== null && env.VPNGATE_TTL !== ""
+        ? Number(env.VPNGATE_TTL)
+        : NaN;
+    if (Number.isFinite(raw) && raw >= 60 && raw <= 86400) return Math.floor(raw);
+    return VPNGATE_CACHE_TTL;
+}
 /** 落地节点块 dialer-proxy 固定指向的分组（WARP 载体，组名带 emoji）。 */
 const VPNGATE_DIALER_PROXY = "🚀 节点选择";
 /** 落地节点命名的类别后缀：家宽（普通节点，排序靠前）与机房（public-vpn 前缀的节点）。 */
@@ -2736,8 +3055,9 @@ async function fetchVpnGateCsv() {
 /**
  * 取 VPN Gate 落地节点池（KV 缓存 → 未命中则拉取 API + 解析 + 选点 → 回写 KV）。
  * 缓存语义（只用 KV，不做模块级内存缓存）：
- *   - 命中：缓存 `{at, nodes}` 且 `Date.now() - at` 小于 TTL（有节点 3h / 空节点 5min），且节点全部通过基本校验；
- *   - 未命中：拉取 API；有节点则写 `{at, nodes}`（TTL 3h），否则写 `{at, nodes: []}`（TTL 5min）。
+ *   - 命中：缓存 `{at, nodes}` 且 `Date.now() - at` 小于 TTL（有节点 vpnGateTtl(env) / 空节点 5min），且节点全部通过基本校验；
+ *   - 未命中：拉取 API；有节点则写 `{at, nodes}`，否则写 `{at, nodes: []}` 做负缓存。
+ * 并发去重：同一 isolate 内多个 /sub 同时未命中时只打一次上游（dedupe）。
  * 永不抛错：任何异常 / 坏数据都按「没有可用落地节点」处理，返回 []。
  * @param {object} env Worker 环境（需含 KV）
  * @returns {Promise<object[]>} 带 name 的落地节点数组（可能为空）
@@ -2748,19 +3068,27 @@ async function loadVPNGatePool(env) {
         const now = Date.now();
         if (cached && Array.isArray(cached.nodes)) {
             const at = Number(cached.at) || 0;
-            const ttlMs = (cached.nodes.length ? VPNGATE_CACHE_TTL : VPNGATE_FAIL_TTL) * 1000;
+            const ttlMs = (cached.nodes.length ? vpnGateTtl(env) : VPNGATE_FAIL_TTL) * 1000;
             if (at > 0 && now - at < ttlMs) {
                 if (cached.nodes.length === 0) return [];
                 if (cached.nodes.every(isValidVpnGateNode)) return cached.nodes;
                 // 缓存里的节点已损坏 → 视为未命中，继续走拉取
             }
         }
+        return await dedupe("vpngate:pool", () => refreshVpnGatePool(env));
+    } catch {
+        return [];
+    }
+}
 
+/** 强制重拉上游并覆盖缓存（面板「立即刷新」与缓存未命中共用）。永不抛错。 */
+async function refreshVpnGatePool(env) {
+    try {
         const csv = await fetchVpnGateCsv();
         const nodes = csv ? buildVpnGatePool(csv) : [];
         const savedAt = Date.now();
         if (nodes.length) {
-            await kvPutJson(env, KV_VPNGATE, { at: savedAt, nodes }, { expirationTtl: VPNGATE_CACHE_TTL });
+            await kvPutJson(env, KV_VPNGATE, { at: savedAt, nodes }, { expirationTtl: vpnGateTtl(env) });
             return nodes;
         }
         await kvPutJson(env, KV_VPNGATE, { at: savedAt, nodes: [] }, { expirationTtl: VPNGATE_FAIL_TTL });
@@ -2768,6 +3096,26 @@ async function loadVPNGatePool(env) {
     } catch {
         return [];
     }
+}
+
+/** 落地池状态（只读 KV，不打上游）：面板用它显示缓存年龄与节点数。 */
+async function handleVpnGateStatus(env) {
+    const cached = await kvJson(env, KV_VPNGATE);
+    const at = cached && Number(cached.at) > 0 ? Number(cached.at) : 0;
+    const nodes = cached && Array.isArray(cached.nodes) ? cached.nodes : [];
+    return json({
+        ok: true,
+        at,
+        age: at ? Date.now() - at : null,
+        count: nodes.length,
+        ttl: vpnGateTtl(env),
+        cached: at > 0,
+    });
+}
+
+async function handleVpnGateRefresh(env) {
+    const nodes = await refreshVpnGatePool(env);
+    return json({ ok: true, count: nodes.length, at: Date.now() });
 }
 
 /* ============================================================================
@@ -2799,6 +3147,18 @@ async function serveAdminAsset(env, url) {
     if (file === "" || file.endsWith("/")) file += "index.html";
     if (file.includes("..")) return text("路径非法", 403);
 
+    const ext = file.split(".").pop().toLowerCase();
+
+    // 1) 本部署自带的静态资源（Pages 高级模式 env.ASSETS）
+    const own = await fetchOwnAsset(env, `/admin/${file}`);
+    if (own) {
+        const ownHeaders = new Headers(own.headers);
+        ownHeaders.set("content-type", MIME[ext] || ownHeaders.get("content-type") || "application/octet-stream");
+        ownHeaders.set("cache-control", "public, max-age=300, must-revalidate");
+        return new Response(own.body, { status: 200, headers: ownHeaders });
+    }
+
+    // 2) 回退：反代 ADMIN_RAW_BASE
     let upstream;
     try {
         upstream = await fetch(`${base}/${file}`, { cf: { cacheEverything: true, cacheTtl: 300 } });
@@ -2807,7 +3167,6 @@ async function serveAdminAsset(env, url) {
     }
     if (!upstream.ok) return text(`上游返回 ${upstream.status}`, upstream.status);
 
-    const ext = file.split(".").pop().toLowerCase();
     // 构造全新响应头：天然丢掉 raw 的 CSP / X-Content-Type-Options / X-Frame-Options /
     // Content-Encoding / Content-Length，也不需要 ACAO（同源使用）。
     const headers = new Headers();
@@ -3190,17 +3549,20 @@ async function handleLogin(request, env, host, ua) {
     try { payload = await request.json(); } catch { payload = {}; }
     const password = payload && typeof payload.password === "string" ? payload.password : "";
 
-    const expect = authKey(env, host, ua);
-    const candidate = md5(password + host + ua);
-    if (!password || !safeEqual(candidate, expect)) {
+    const expect = String(env.ADMIN);
+    if (!password || !safeEqual(password, expect)) {
         try { await env.KV.put(failKey, String(fails + 1), { expirationTtl: LOGIN_FAIL_TTL }); } catch { /* 忽略 */ }
         return json({ ok: false, error: "密码错误" }, 401);
     }
 
     try { await env.KV.delete(failKey); } catch { /* 忽略 */ }
+    const session = await issueSession(env, host);
     const headers = new Headers(JSON_HEADERS);
-    headers.set("set-cookie", sessionCookie(expect, COOKIE_MAX_AGE));
-    return new Response(JSON.stringify({ ok: true, key: expect }), { status: 200, headers });
+    headers.set("set-cookie", sessionCookie(session, COOKIE_MAX_AGE));
+    return new Response(JSON.stringify({ ok: true, key: session, expiresAt: Date.now() + SESSION_TTL_MS }), {
+        status: 200,
+        headers,
+    });
 }
 
 function handleLogout() {
@@ -3241,21 +3603,51 @@ async function handleSubTokenReset(env, url, host, ua) {
     return json({ ok: true, token, subUrl: `${url.origin}/sub?token=${token}` });
 }
 
-async function handleKeys(env) {
+/** 记录一次私钥导出（只保留最近 KEYS_AUDIT_MAX 条；审计失败不阻断导出）。 */
+async function recordKeysAudit(env, request) {
+    try {
+        const prev = await kvJson(env, KV_KEYS_AUDIT);
+        const items = prev && Array.isArray(prev.items) ? prev.items : [];
+        items.unshift({
+            at: Date.now(),
+            ip: request.headers.get("cf-connecting-ip") || "",
+            ua: String(request.headers.get("user-agent") || "").slice(0, 120),
+        });
+        await kvPutJson(env, KV_KEYS_AUDIT, { items: items.slice(0, KEYS_AUDIT_MAX) });
+    } catch { /* 忽略 */ }
+}
+
+/**
+ * 导出完整凭证（唯一含私钥的接口）。
+ *
+ * 需要显式 `?confirm=1`：避免面板每次刷新状态都把私钥拉到浏览器内存，
+ * 也避免任何"顺手点开"或脚本误调用就能拿到私钥；每次导出都会写一条审计记录。
+ */
+async function handleKeys(env, url, request) {
+    if (String(url.searchParams.get("confirm") || "") !== "1") {
+        return json({ ok: false, error: "导出私钥需要 confirm=1" }, 400);
+    }
+    await recordKeysAudit(env, request);
     const wg = await kvJson(env, KV_WG);
     const masque = await kvJson(env, KV_MASQUE);
     return json({ ok: true, wg: wg || null, masque: masque || null });
 }
 
 /**
- * 按请求 UA 判断是否为 Shadowrocket（小火箭）客户端。
- * 判定规则：UA 全小写后包含 "shadowrocket"（小火箭拉订阅时的 UA 含该词）。
- * 其它任何 UA（空 UA、浏览器、mihomo、curl 等）一律按 Clash/mihomo 订阅返回。
- * @param {string} ua 请求 User-Agent 原文（可为空串）
- * @returns {boolean} true 表示应返回 Shadowrocket 订阅正文
+ * 订阅格式判定：显式 `?format=` 优先，其次按 UA 识别。
+ *   - `format=v2ray` / `wireguard`，或 UA 含 v2ray / xray  → v2rayN 订阅（wireguard://）
+ *   - `format=sr` / `shadowrocket`，或 UA 含 shadowrocket   → 小火箭订阅
+ *   - 其余（含 `format=mihomo|clash|yaml`）                 → mihomo YAML
  */
-function isShadowrocketUa(ua) {
-    return String(ua === null || ua === undefined ? "" : ua).toLowerCase().includes("shadowrocket");
+function detectSubFormat(url, ua) {
+    const explicit = String(url.searchParams.get("format") || "").toLowerCase();
+    if (explicit === "v2ray" || explicit === "wireguard") return "v2ray";
+    if (explicit === "sr" || explicit === "shadowrocket") return "shadowrocket";
+    if (explicit === "mihomo" || explicit === "clash" || explicit === "yaml") return "mihomo";
+    const text = String(ua === null || ua === undefined ? "" : ua).toLowerCase();
+    if (text.includes("shadowrocket")) return "shadowrocket";
+    if (text.includes("v2ray") || text.includes("xray")) return "v2ray";
+    return "mihomo";
 }
 
 async function handleSub(env, url, ua) {
@@ -3271,22 +3663,25 @@ async function handleSub(env, url, ua) {
     const masque = await kvJson(env, KV_MASQUE);
     if (!wg || !masque) return subNotFound();
 
-    // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；其余一律 mihomo YAML
-    const shadowrocket = isShadowrocketUa(ua);
+    const format = detectSubFormat(url, ua);
     let body = "";
     try {
-        if (shadowrocket) {
+        if (format === "v2ray") {
+            // v2rayN：只有裸 WireGuard 节点，不请求 VPN Gate（落地节点是 openvpn，Xray 不支持）
+            const endpoints = await resolveEndpointsForSub(env, ua);
+            body = 生成V2ray订阅(wg, endpoints);
+        } else if (format === "shadowrocket") {
             // 小火箭订阅不含落地节点：不请求 VPN Gate（也就不会为它写 KV 缓存），
-            // 但同样实时拉一次 admin/ips.json 决定节点端点
-            const endpoints = await resolveEndpoints(env, ua);
+            // 但同样实时拉一次端点配置（叠加优选）
+            const endpoints = await resolveEndpointsForSub(env, ua);
             body = 生成Shadowrocket订阅(wg, masque, endpoints);
         } else {
             // YAML 订阅：并行取 VPN Gate 落地节点池与在线端点配置。
             // 两者都永不抛错：loadVPNGatePool 失败 / 空结果时落地节点数组为空（「🏠 落地选择」只剩
-            // ["🚀 节点选择"]）；resolveEndpoints 失败时回退内置 CFG.endpoints。订阅照常 200。
+            // ["🚀 节点选择"]）；端点解析失败时回退内置 CFG.endpoints。订阅照常 200。
             const [vpnGateNodes, endpoints] = await Promise.all([
                 loadVPNGatePool(env),
-                resolveEndpoints(env, ua),
+                resolveEndpointsForSub(env, ua),
             ]);
             body = 生成完整配置(wg, masque, vpnGateNodes, endpoints);
         }
@@ -3294,7 +3689,7 @@ async function handleSub(env, url, ua) {
         // 凭证损坏同样不给提示，避免暴露内部状态
         return subNotFound();
     }
-    if (shadowrocket) {
+    if (format !== "mihomo") {
         return new Response(body, { status: 200, headers: TEXT_HEADERS });
     }
     return new Response(body, {
@@ -3360,9 +3755,17 @@ export default {
                 if (method !== "GET" && method !== "HEAD") return text("请用 GET", 405);
                 // 已持有有效会话（Cookie / X-Auth-Key / Bearer 任一）时直接进面板，不再重复输入密码。
                 // 未配置 ADMIN（或 env 缺失）时没人能通过鉴权，照常展示登录页。
-                if (env && env.ADMIN && requireAuth(request, env, host, ua)) {
+                if (env && env.ADMIN && await requireAuth(request, env, host, ua)) {
                     return new Response(null, { status: 302, headers: LOGIN_REDIRECT_HEADERS });
                 }
+                // 1) 本部署自带的登录页（Pages 高级模式 env.ASSETS）
+                const ownLogin = await fetchOwnAsset(env, "/admin/login.html");
+                if (ownLogin) {
+                    const ownBody = await ownLogin.text();
+                    return new Response(method === "HEAD" ? null : ownBody, { status: 200, headers: HTML_HEADERS });
+                }
+
+                // 2) 回退：反代 ADMIN_RAW_BASE 的 login.html
                 const base = rawBase(env);
                 // 登录页本身一律 no-store（与内置回退页一致）：该 URL 的响应取决于请求方的会话状态，
                 // 一旦被浏览器缓存，60 秒内会绕过上面的 Cookie 校验，又看到登录页。
@@ -3383,7 +3786,7 @@ export default {
             /* ---- /admin：先鉴权，再重定向到 /admin/ ---- */
             if (pathname === "/admin" || pathname.startsWith("/admin/")) {
                 if (!env || !env.ADMIN) return text("未配置 ADMIN", 503);
-                if (!requireAuth(request, env, host, ua)) {
+                if (!await requireAuth(request, env, host, ua)) {
                     const accept = request.headers.get("accept") || "";
                     if (accept.includes("text/html")) {
                         return new Response(null, { status: 302, headers: { location: "/" } });
@@ -3405,7 +3808,7 @@ export default {
                     return await handleLogin(request, env, host, ua);
                 }
 
-                if (!requireAuth(request, env, host, ua)) {
+                if (!await requireAuth(request, env, host, ua)) {
                     return json({ ok: false, error: "未授权" }, 401);
                 }
 
@@ -3431,7 +3834,22 @@ export default {
                 }
                 if (pathname === "/api/keys") {
                     if (method !== "GET") return json({ ok: false, error: "请用 GET" }, 405);
-                    return await handleKeys(env);
+                    return await handleKeys(env, url, request);
+                }
+                if (pathname === "/api/endpoints") {
+                    if (method !== "GET") return json({ ok: false, error: "请用 GET" }, 405);
+                    return await handleEndpoints(env, ua);
+                }
+                if (pathname === "/api/preferred") {
+                    if (method === "GET") return await handlePreferredGet(env);
+                    if (method === "POST") return await handlePreferredSet(env, request);
+                    if (method === "DELETE") return await handlePreferredClear(env);
+                    return json({ ok: false, error: "请用 GET / POST / DELETE" }, 405);
+                }
+                if (pathname === "/api/vpngate") {
+                    if (method === "GET") return await handleVpnGateStatus(env);
+                    if (method === "POST") return await handleVpnGateRefresh(env);
+                    return json({ ok: false, error: "请用 GET / POST" }, 405);
                 }
                 return json({ ok: false, error: "未知接口" }, 404);
             }
