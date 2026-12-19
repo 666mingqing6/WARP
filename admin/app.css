@@ -3136,3 +3136,33 @@ html[data-theme="dark"] .theme-toggle .icon-moon {
         display: none;
     }
 }
+
+/* 面板内联状态行：把「失败无提示」变成可见信息 */
+.pref-status {
+    margin: 0 0 12px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--muted);
+}
+
+.pref-status.is-ok {
+    border-color: var(--ok-soft);
+    background: var(--ok-soft);
+    color: var(--ok-text);
+}
+
+.pref-status.is-warn {
+    border-color: var(--warn-soft);
+    background: var(--warn-soft);
+    color: var(--warn-text);
+}
+
+.pref-status.is-err {
+    border-color: var(--accent-soft);
+    background: var(--accent-soft);
+    color: var(--accent-strong);
+}

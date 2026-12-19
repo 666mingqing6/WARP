@@ -1881,8 +1881,8 @@
 
     /* ------------------------------ 在线优选 / 落地节点池 ------------------------------ */
 
-    var PROBE_TIMEOUT_MS = 2500;   // 单个端点探测超时
-    var PROBE_CONCURRENCY = 6;     // 并发探测数
+    var PROBE_TIMEOUT_MS = 2000;   // 单个端点探测超时
+    var PROBE_CONCURRENCY = 10;    // 并发探测数
     var SLOW_MS = 400;             // 超过该延迟标为"偏慢"
 
     var pref = { results: [], saved: [], testing: false };
@@ -1903,6 +1903,20 @@
         if (seconds < 60) return seconds + " 秒前";
         if (seconds < 3600) return Math.round(seconds / 60) + " 分钟前";
         return Math.round(seconds / 3600) + " 小时前";
+    }
+
+    /** 面板内联状态行：空文本则隐藏，避免"失败无提示"。 */
+    function setStatus(id, message, kind) {
+        var node = byId(id);
+        if (!node) return;
+        if (!message) {
+            node.hidden = true;
+            node.textContent = "";
+            return;
+        }
+        node.hidden = false;
+        node.textContent = message;
+        node.className = "pref-status" + (kind ? " is-" + kind : "");
     }
 
     /**
@@ -1973,8 +1987,12 @@
         try {
             var r = await api("/api/preferred");
             pref.saved = (r.ok && r.body && Array.isArray(r.body.ips)) ? r.body.ips : [];
+            if (!r.ok) {
+                setStatus("pref-status", "读取已保存的优选失败（HTTP " + r.status + "）。", "err");
+            }
         } catch (e) {
             pref.saved = [];
+            setStatus("pref-status", "读取已保存的优选失败：" + (e && e.message ? e.message : e), "err");
         }
         var savedEl = byId("pref-saved");
         if (pref.saved.length) {
@@ -2001,11 +2019,22 @@
         if (text) text.textContent = "测速中…";
         if (saveBtn) saveBtn.disabled = true;
         if (progress) progress.hidden = false;
+        if (fill) fill.style.width = "0%";
+        if (ptext) ptext.textContent = "准备中…";
+        setStatus("pref-status", "正在读取候选端点…", "");
 
         try {
             var r = await api("/api/endpoints");
-            var candidates = (r.ok && r.body && Array.isArray(r.body.candidates)) ? r.body.candidates : [];
+            var candidates = (r.ok && r.body && Array.isArray(r.body.candidates)) ? r.body.candidates : null;
+            if (!candidates) {
+                var why = !r.ok ? ("接口返回 HTTP " + r.status) : "接口返回格式异常";
+                setStatus("pref-status", "无法获取候选端点：" + why + "。若持续出现，请确认 Worker 已更新到最新版本。", "err");
+                toast("获取候选端点失败", "err");
+                log("获取候选端点失败：" + why, "err");
+                return;
+            }
             if (!candidates.length) {
+                setStatus("pref-status", "当前端点配置没有可测速的候选。", "warn");
                 log("没有可测速的候选端点", "warn");
                 return;
             }
@@ -2014,6 +2043,7 @@
             var total = candidates.length;
             var doneCount = 0;
             var queue = candidates.slice();
+            setStatus("pref-status", "正在测速 " + total + " 个候选端点（并发 " + PROBE_CONCURRENCY + "，单项超时 " + (PROBE_TIMEOUT_MS / 1000) + " 秒）…", "");
 
             var worker = async function () {
                 while (queue.length) {
@@ -2037,9 +2067,17 @@
 
             var reachable = pref.results.filter(function (x) { return x.ok; }).length;
             if (saveBtn) saveBtn.disabled = reachable === 0;
+            if (reachable === 0) {
+                setStatus("pref-status", "所有端点探测均超时。若你处于会拦截「直连 IP 的 HTTPS」的网络，这属于预期；可改用订阅里的「⚡ 自动选择」分组，由客户端自己测速选点。", "warn");
+            } else {
+                setStatus("pref-status", "测速完成：" + reachable + " / " + total + " 个端点可达，已按延迟排序。", "ok");
+            }
             log("测速完成：" + reachable + " / " + total + " 个端点可达", reachable ? "ok" : "warn");
         } catch (e) {
-            log("测速失败：" + (e && e.message ? e.message : e), "err");
+            var message = e && e.message ? e.message : String(e);
+            setStatus("pref-status", "测速失败：" + message, "err");
+            toast("测速失败", "err");
+            log("测速失败：" + message, "err");
         } finally {
             pref.testing = false;
             if (btn) btn.disabled = false;
@@ -2077,15 +2115,19 @@
     async function loadVpnGate() {
         try {
             var r = await api("/api/vpngate");
-            if (!r.ok || !r.body) return;
+            if (!r.ok || !r.body) {
+                setStatus("vg-status", "读取落地池状态失败（HTTP " + r.status + "）。若持续出现，请确认 Worker 已更新到最新版本。", "err");
+                return;
+            }
             var count = byId("vg-count");
             var age = byId("vg-age");
             var ttl = byId("vg-ttl");
             if (count) count.textContent = r.body.count + " 个";
             if (age) age.textContent = r.body.cached ? fmtAge(r.body.age) : "尚未拉取";
             if (ttl) ttl.textContent = Math.round(r.body.ttl / 60) + " 分钟";
+            setStatus("vg-status", "", "");
         } catch (e) {
-            /* 状态读取失败不影响其它功能 */
+            setStatus("vg-status", "读取落地池状态失败：" + (e && e.message ? e.message : e), "err");
         }
     }
 
