@@ -3152,10 +3152,15 @@ async function serveAdminAsset(env, url) {
     // 1) 本部署自带的静态资源（Pages 高级模式 env.ASSETS）
     const own = await fetchOwnAsset(env, `/admin/${file}`);
     if (own) {
-        const ownHeaders = new Headers(own.headers);
-        ownHeaders.set("content-type", MIME[ext] || ownHeaders.get("content-type") || "application/octet-stream");
+        // 必须只保留 content-type / cache-control，丢弃 content-encoding 与 content-length：
+        // 运行时返回的正文可能已被解码，原样透传长度头会让浏览器按错误长度截断，
+        // 表现为 app.js / app.css 被截断、面板脚本整体解析失败（点击无反应、面板空白）。
+        // 这里读成 ArrayBuffer 再用全新响应头返回，与 raw 反代分支保持同样的"重建响应头"策略。
+        const body = await own.arrayBuffer();
+        const ownHeaders = new Headers();
+        ownHeaders.set("content-type", MIME[ext] || "application/octet-stream");
         ownHeaders.set("cache-control", "public, max-age=300, must-revalidate");
-        return new Response(own.body, { status: 200, headers: ownHeaders });
+        return new Response(body, { status: 200, headers: ownHeaders });
     }
 
     // 2) 回退：反代 ADMIN_RAW_BASE

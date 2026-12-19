@@ -317,6 +317,30 @@ test("管理面板：优先用本部署的 env.ASSETS，缺失时回退 raw 反�
     assert.equal(loginPage.status, 200);
 });
 
+test("管理面板静态资源：重建响应头，不透传 content-length / content-encoding", async () => {
+    // 模拟上游给出一个「长度头与正文不一致」的响应（运行时已解码正文，但头仍写着压缩长度）。
+    // 若原样透传，浏览器会按 content-length 截断，app.js 直接解析失败 —— 表现为面板点击无反应。
+    const assets = {
+        fetch: async () =>
+            new Response("<h1>own panel</h1>", {
+                status: 200,
+                headers: {
+                    "content-length": "3",
+                    "content-encoding": "gzip",
+                    "content-type": "text/html",
+                },
+            }),
+    };
+    const { env } = makeEnv({ ASSETS: assets });
+    const { key } = await (await login(env)).json();
+
+    const res = await worker.fetch(req("/admin/", { token: key }), env);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-length"), null, "不应透传上游长度头");
+    assert.equal(res.headers.get("content-encoding"), null, "不应透传上游编码头");
+    assert.equal(await res.text(), "<h1>own panel</h1>", "正文必须完整，不能被截断");
+});
+
 test("未鉴权访问 /admin：浏览器跳转登录页，脚本返回 401", async () => {
     const { env } = makeEnv();
     const browser = await worker.fetch(
